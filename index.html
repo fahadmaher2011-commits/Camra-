@@ -1,0 +1,291 @@
+
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHADOW CAM</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#08090d;color:white;
+ font-family:Arial;text-align:center
+}
+header{padding:20px 10px}
+h1{letter-spacing:5px;font-size:30px}
+p{color:#aaa;font-size:13px}
+.stage{
+ width:100%;max-width:900px;margin:10px auto;
+ background:#111;aspect-ratio:16/9;overflow:hidden
+}
+canvas,video.preview{
+ width:100%;height:100%;display:block;
+ object-fit:contain
+}
+video#camera{display:none}
+.controls{
+ display:flex;justify-content:center;
+ flex-wrap:wrap;gap:10px;padding:15px
+}
+button,.save{
+ border:1px solid #555;background:#191b22;
+ color:white;padding:14px 20px;
+ border-radius:30px;font-size:15px;
+ text-decoration:none;display:inline-block
+}
+button:disabled{opacity:.4}
+#status{color:#bbb;padding:12px}
+#previewBox{display:none}
+.note{color:#777;font-size:12px;padding:15px}
+</style>
+</head>
+<body>
+
+<header>
+<h1>SHADOW CAM</h1>
+<p>حوّل نفسك إلى ظل أسود 🖤</p>
+</header>
+
+<div class="stage" id="liveBox">
+<canvas id="output"></canvas>
+</div>
+
+<video id="camera" autoplay playsinline muted></video>
+
+<div class="stage" id="previewBox">
+<video id="preview" class="preview" controls playsinline></video>
+</div>
+
+<div class="controls">
+<button id="start">تشغيل الكاميرا</button>
+<button id="record" disabled>ابدأ التصوير</button>
+<button id="stop" disabled>إيقاف التصوير</button>
+<button id="again" style="display:none">تصوير جديد</button>
+<a id="save" class="save" style="display:none" download="shadow-video.webm">حفظ الفيديو</a>
+</div>
+
+<div id="status">اضغط تشغيل الكاميرا للبدء</div>
+<p class="note">الفيديو تتم معالجته وتسجيله على جهازك.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
+
+<script>
+const camera=document.getElementById("camera");
+const canvas=document.getElementById("output");
+const ctx=canvas.getContext("2d");
+const preview=document.getElementById("preview");
+
+const startBtn=document.getElementById("start");
+const recordBtn=document.getElementById("record");
+const stopBtn=document.getElementById("stop");
+const againBtn=document.getElementById("again");
+const saveBtn=document.getElementById("save");
+const statusText=document.getElementById("status");
+
+let stream=null;
+let segmentation=null;
+let running=false;
+let busy=false;
+let recorder=null;
+let chunks=[];
+let recording=false;
+let animationId=null;
+let lastResults=null;
+
+function drawResults(results){
+ const w=canvas.width,h=canvas.height;
+
+ ctx.save();
+ ctx.clearRect(0,0,w,h);
+
+ // الخلفية الأصلية
+ ctx.globalCompositeOperation="source-over";
+ ctx.drawImage(results.image,0,0,w,h);
+
+ // رسم قناع الشخص بالأسود
+ ctx.globalCompositeOperation="source-over";
+ ctx.fillStyle="#000";
+ ctx.fillRect(0,0,w,h);
+
+ ctx.globalCompositeOperation="destination-in";
+ ctx.drawImage(results.segmentationMask,0,0,w,h);
+
+ ctx.globalCompositeOperation="destination-over";
+ ctx.drawImage(results.image,0,0,w,h);
+
+ ctx.restore();
+}
+
+async function processFrame(){
+ if(!running)return;
+
+ if(!busy && camera.readyState>=2){
+  busy=true;
+  try{
+   await segmentation.send({image:camera});
+  }catch(e){console.error(e)}
+  busy=false;
+ }
+
+ if(running) animationId=requestAnimationFrame(processFrame);
+}
+
+async function startCamera(){
+ try{
+  startBtn.disabled=true;
+  statusText.textContent="جاري تشغيل الكاميرا...";
+
+  stream=await navigator.mediaDevices.getUserMedia({
+   video:{
+    facingMode:"user",
+    width:{ideal:1280},
+    height:{ideal:720}
+   },
+   audio:false
+  });
+
+  camera.srcObject=stream;
+  await camera.play();
+
+  canvas.width=camera.videoWidth;
+  canvas.height=camera.videoHeight;
+
+  segmentation=new SelfieSegmentation({
+   locateFile:file=>
+    `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${file}`
+  });
+
+  segmentation.setOptions({
+   modelSelection:1,
+   selfieMode:false
+  });
+
+  segmentation.onResults(results=>{
+   if(!running)return;
+   lastResults=results;
+   drawResults(results);
+  });
+
+  running=true;
+  recordBtn.disabled=false;
+  statusText.textContent="الكاميرا جاهزة!";
+
+  processFrame();
+
+ }catch(e){
+  console.error(e);
+  statusText.textContent="تعذر تشغيل الكاميرا. تأكدي من السماح بإذن الكاميرا.";
+  startBtn.disabled=false;
+ }
+}
+
+function startRecording(){
+ if(!canvas.captureStream){
+  statusText.textContent="متصفحك لا يدعم تسجيل الفيديو.";
+  return;
+ }
+
+ chunks=[];
+
+ const canvasStream=canvas.captureStream(30);
+
+ const mimeTypes=[
+  "video/webm;codecs=vp9",
+  "video/webm;codecs=vp8",
+  "video/webm"
+ ];
+
+ const mimeType=mimeTypes.find(t=>MediaRecorder.isTypeSupported(t));
+
+ try{
+  recorder=new MediaRecorder(
+   canvasStream,
+   mimeType?{mimeType}:undefined
+  );
+
+  recorder.ondataavailable=e=>{
+   if(e.data && e.data.size>0)chunks.push(e.data);
+  };
+
+  recorder.onstop=()=>{
+   const blob=new Blob(chunks,{
+    type:recorder.mimeType || "video/webm"
+   });
+
+   const url=URL.createObjectURL(blob);
+   preview.src=url;
+   preview.load();
+
+   saveBtn.href=url;
+   saveBtn.download="shadow-video.webm";
+   saveBtn.style.display="inline-block";
+
+   document.getElementById("liveBox").style.display="none";
+   document.getElementById("previewBox").style.display="block";
+
+   againBtn.style.display="inline-block";
+   statusText.textContent="تم تجهيز الفيديو! شاهديه ثم احفظيه.";
+   canvas.getCaptureStream?.()?.getTracks?.().forEach(t=>t.stop());
+  };
+
+  recorder.start(1000);
+  recording=true;
+
+  recordBtn.disabled=true;
+  stopBtn.disabled=false;
+  statusText.textContent="جاري تسجيل الفيديو...";
+
+ }catch(e){
+  console.error(e);
+  statusText.textContent="تعذر بدء التسجيل.";
+ }
+}
+
+function stopRecording(){
+ if(recorder && recording){
+  recording=false;
+  recorder.stop();
+  stopBtn.disabled=true;
+  recordBtn.disabled=false;
+ }
+}
+
+function newRecording(){
+ if(preview.src)URL.revokeObjectURL(preview.src);
+
+ preview.pause();
+ preview.removeAttribute("src");
+ preview.load();
+
+ saveBtn.style.display="none";
+ againBtn.style.display="none";
+
+ document.getElementById("previewBox").style.display="none";
+ document.getElementById("liveBox").style.display="block";
+
+ statusText.textContent="جاهزة لتصوير فيديو جديد.";
+}
+
+function stopCamera(){
+ running=false;
+ if(animationId)cancelAnimationFrame(animationId);
+
+ if(stream){
+  stream.getTracks().forEach(t=>t.stop());
+  stream=null;
+ }
+
+ camera.srcObject=null;
+ recordBtn.disabled=true;
+ stopBtn.disabled=true;
+ startBtn.disabled=false;
+ statusText.textContent="تم إيقاف الكاميرا.";
+}
+
+startBtn.addEventListener("click",startCamera);
+recordBtn.addEventListener("click",startRecording);
+stopBtn.addEventListener("click",stopRecording);
+againBtn.addEventListener("click",newRecording);
+</script>
+</body>
+</html>
